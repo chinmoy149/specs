@@ -91,10 +91,19 @@ from deviations import Finding  # noqa: E402
 import deviations as dv  # noqa: E402
 
 BLOCK_SIZE = 8192
+
+# What RPutfhBad sends: bytes no server issued as a filehandle.  The length is
+# an ordinary one on purpose -- an empty handle is NFS4ERR_NOFILEHANDLE to
+# knfsd and one over NFS4_FHSIZE (128) is a decode error, and neither is the
+# NFS4ERR_BADHANDLE under test.  The first byte is not 1 either: knfsd reads
+# it as the handle's version, and a version-1 handle naming an unknown export
+# is NFS4ERR_STALE there, which is a different (and equally correct) refusal.
+BAD_FH = b"\xee" * 32
 LOCK_BYTES = 8
 TO_EOF = 0xffffffffffffffff
 
 NFS4_OK = 0
+E_STALE = dv.NFS4ERR_STALE
 E_DELAY = dv.NFS4ERR_DELAY
 E_GRACE = dv.NFS4ERR_GRACE
 E_DENIED = dv.NFS4ERR_DENIED
@@ -526,7 +535,12 @@ class Replayer:
             # onto the pseudo-root instead; see P_ROOT_EXPORT.
             return c4.enc_putfh(self.fh[0])
         if tag == "RPutfh":
+            # A removed inode's handle is still in self.fh -- nothing ever
+            # drops one -- so a stale PUTFH sends the handle the server
+            # issued while the object lived.
             return c4.enc_putfh(self.real_fh(v))
+        if tag == "RPutfhBad":
+            return c4.enc_putfh(BAD_FH)
         if tag == "RGetfh":
             return c4.enc_getfh()
         if tag == "RSavefh":
@@ -1175,6 +1189,17 @@ class Replayer:
         if tag == "SClose" and pair == {NFS4_OK, E_LOCKS_HELD}:
             self.caps_mismatch("closeFreesLocks",
                                f"expected {est}, got {ast}")
+        if tag == "SPutfh" and est == E_STALE and ast == NFS4_OK:
+            # The cell says its server refuses a stale handle at PUTFH and
+            # this one accepted it, leaving the refusal to the first use:
+            # the other conformant shape (policies.staleAtPutfh).  Only this
+            # direction is reconciled.  The reverse -- NFS4ERR_STALE where
+            # the model holds the object live -- is a divergence in what
+            # exists, not in where its absence is reported.
+            self.caps_mismatch(
+                "staleAtPutfh",
+                "model expected NFS4ERR_STALE at PUTFH, server accepted "
+                "the handle")
         if tag == "SOpen" and est == E_DELAY and ast == NFS4_OK:
             self.caps_mismatch(
                 "conflictDelays",
@@ -1286,6 +1311,8 @@ class Replayer:
             eop = ops[i]["tag"] if i < len(ops) else "?"
             if eop == "RPutfh":
                 ctx["cur"] = ops[i]["value"]
+            elif eop == "RPutfhBad":
+                ctx["cur"] = None
             elif eop == "RPutrootfh":
                 ctx["cur"] = 0
             elif eop == "RSavefh":

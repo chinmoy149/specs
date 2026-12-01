@@ -61,10 +61,15 @@ module nfs4 {
     //    filesystem, with the pseudo-root above it).  The two shapes give
     //    LOOKUPP at ROOT different -- and both conformant -- answers; see
     //    Caps.rootExport and opLookupp.
+    //  - P_STALE_AT_PUTFH: PUTFH itself refuses a filehandle whose object is
+    //    gone with NFS4ERR_STALE (vs accepting it and leaving the refusal to
+    //    the first operation that uses it).  The two shapes give compounds
+    //    of different lengths; see Caps.staleAtPutfh and opPutfh.
     const P_CONFLICT_DELAYS: bool
     const P_CLOSE_FREES_LOCKS: bool
     const P_LAYOUT_WHOLE_FILE: bool
     const P_ROOT_EXPORT: bool
+    const P_STALE_AT_PUTFH: bool
 
     // Known divergences the implementation under test still carries, named by
     // the consumer's config rather than forgiven by the replay harness after
@@ -286,6 +291,7 @@ module nfs4 {
             closeFreesLocks: P_CLOSE_FREES_LOCKS,
             layoutWholeFile: P_LAYOUT_WHOLE_FILE,
             rootExport: P_ROOT_EXPORT,
+            staleAtPutfh: P_STALE_AT_PUTFH,
             // Threaded through Caps rather than passed beside it: every
             // evaluation step already carries Caps, so a deviating branch can
             // ask `hasDev(a, "...")` wherever the divergence actually is
@@ -626,10 +632,12 @@ module nfs4 {
 
     // Layouts do not pin their file (see pinnedInos), so one can outlive the
     // inode it describes.  Such a layout is unusable for generation: reaching
-    // it means a PUTFH of a removed ino, and the model deliberately leaves the
-    // position of that STALE open -- PUTFH may report it or defer to the first
-    // use (R-CORE-102) -- so the generator must not present one.  A layout on
-    // a file that is still open but has lost its last link is held back too:
+    // it means a PUTFH of a removed ino that a layout still names, and
+    // whether that filehandle is stale is the server's choice -- one that
+    // reaped the file at its last close refuses it, one that counts the
+    // layout as a reference to the file still serves it -- so the generator
+    // must not present one (staleInos leaves those inodes out too).  A layout
+    // on a file that is still open but has lost its last link is held back too:
     // RFC 8881 12.5.5 lets a server recall it at the REMOVE, at the last close
     // or never (layoutUncertain), and those choices leave different layout
     // state behind.  Nothing is held back because some server gets it wrong.
@@ -637,6 +645,16 @@ module nfs4 {
         sdb.layouts.keys().filter(s =>
             clientUsable(sdb.layouts.get(s).client) and
             not(layoutUncertain(fs, sdb, s)))
+
+    // Inodes whose filehandle every server must refuse as stale: the object
+    // was removed and reaped (fs.removed; nextIno never hands a number out
+    // twice, so a removed ino stays removed), and no layout still names it.
+    // An unlinked file that is still open or delegated is not here at all --
+    // it is live until its last pin goes (pinnedInos) -- and one a layout
+    // names is left out because servers differ on it (usableLayouts).
+    def staleInos: Set[Ino] =
+        fs.removed.exclude(
+            sdb.layouts.keys().map(s => sdb.layouts.get(s).file))
 
     // Opens a LAYOUTGET may be issued through: not one on a file with no
     // links left, for the reason usableLayouts gives (see opLayoutget).
@@ -1157,6 +1175,42 @@ module nfs4 {
             nondet c = oneOf(sdb.clients.keys())
             runC([ RRenew(c) ])
         },
+    }
+
+    // PUTFH of a filehandle whose object is gone (NFS4ERR_STALE, RFC 7530
+    // 13.1.2.7 / RFC 8881 15.1.2.7), followed by an operation that would use
+    // it.  Where the cell's server refuses at PUTFH (P_STALE_AT_PUTFH) the
+    // compound ends there and the second operation is never evaluated;
+    // where it defers, PUTFH succeeds and the second operation is the one
+    // refused -- GETATTR, GETFH, READDIR or LOOKUPP, each through fhGate.
+    // The handle is always one that was stale before the compound began: a
+    // handle whose object is removed between its PUTFH and its use inside
+    // one compound is not generated, because servers that hold the object
+    // referenced for the length of the compound answer it differently.
+    //
+    // Drawn only by stepFilehandle, as putfhBad is (see testStateid for why
+    // an action does not join an existing flavour's list).
+    action putfhStale = all {
+        genReady,
+        staleInos.size() > 0,
+        {
+            nondet o = oneOf(staleInos)
+            nondet w = oneOf(0.to(3))
+            val use = if (w == 0) RGetattr
+                      else if (w == 1) RGetfh
+                      else if (w == 2) RReaddir
+                      else RLookupp
+            runC(withSess(anyReady, [ RPutfh(o), use ]))
+        },
+    }
+
+    // PUTFH of bytes that are not a filehandle (NFS4ERR_BADHANDLE, RFC 7530
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  The compound ends at the PUTFH on
+    // every server -- this error is PUTFH's alone -- so the GETATTR behind
+    // it is there to be not evaluated.
+    action putfhBad = all {
+        genReady,
+        runC(withSess(anyReady, [ RPutfhBad, RGetattr ])),
     }
 
     // RESTOREFH (RFC 7530 16.31 / RFC 8881 18.30): with a SAVEFH earlier in
@@ -2545,6 +2599,20 @@ module nfs4 {
         nsBindConnToSession,
     }
 
+    // The namespace workload with invalid filehandles mixed in, three draws
+    // in eight: stepNamespaceBody creates and removes objects, which is what
+    // makes a filehandle stale, and putfhStale and putfhBad present what it
+    // leaves behind.  putfhStale is listed twice because it is the one with
+    // variety -- which object went, and which operation follows -- and it
+    // cannot be drawn at all until something has been removed; a bad handle
+    // is the same compound every time.  A flavour of its own, for the reason
+    // stepStateidBody gives.
+    action stepFilehandleBody = any {
+        stepNamespaceBody, stepNamespaceBody, stepNamespaceBody,
+        stepNamespaceBody, stepNamespaceBody,
+        putfhStale, putfhStale, putfhBad,
+    }
+
     // Delegation lifecycle: grants, cross-client conflicts (recall +
     // NFS4ERR_DELAY), returns and retried opens.  Both clients collide on
     // the small NAMES set, so A-holds/B-breaks sequences arise routinely;
@@ -2694,6 +2762,7 @@ module nfs4 {
     action stepState     = if (reclaimPending) reclaimFirst else stepStateBody
     action stepStateid   = if (reclaimPending) reclaimFirst else stepStateidBody
     action stepNamespace = if (reclaimPending) reclaimFirst else stepNamespaceBody
+    action stepFilehandle = if (reclaimPending) reclaimFirst else stepFilehandleBody
     action stepDeleg     = if (reclaimPending) reclaimFirst else stepDelegBody
     action stepData      = if (reclaimPending) reclaimFirst else stepDataBody
     action stepTypes     = if (reclaimPending) reclaimFirst else stepTypesBody
@@ -2861,6 +2930,30 @@ module nfs4 {
             .then(runC(withSess(0, [RTestStateid([
                 SelRef({sid: 0, kind: KOpen, argSeq: 0}),
                 SelRef({sid: 0, kind: KOpen, argSeq: 2})])])))
+
+    // Filehandles a server must refuse, in one fixed trace: a directory and
+    // a symbolic link are created and removed, each handle is presented again
+    // (NFS4ERR_STALE), then bytes that never were a filehandle
+    // (NFS4ERR_BADHANDLE), and last the root's own handle, to see that the
+    // refusals left the server serving.  No regular file: removing one that
+    // is open or delegated is its own subject, and a directory and a
+    // symbolic link are stale the moment their one name goes.  A cell
+    // without a stepFilehandle batch draws no invalid filehandle from any
+    // walk, so the shapes are exported deterministically.
+    run staleFilehandleRegression =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FDir, name: "sd", mode: 493, target: ""}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FLnk, name: "sl", mode: 511, target: "t"}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sd")])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
+            .then(runC(withSess(0, [RPutfh(1), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+            .then(runC(withSess(0, [RPutfhBad, RGetattr])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RGetattr])))
 
     // SECINFO of an over-long name.  The random walk reaches it only when
     // nsBadName draws both its SECINFO arm and NLONG (one draw in 133), which

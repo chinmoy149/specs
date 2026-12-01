@@ -106,7 +106,9 @@ v4:SOpen:WRONG_TYPE
 v4:SOpenConfirm:OK
 v4:SOpenDowngrade:INVAL
 v4:SOpenDowngrade:OK
+v4:SPutfh:BADHANDLE
 v4:SPutfh:OK
+v4:SPutfh:STALE
 v4:SPutrootfh:OK
 v4:SRead:INVAL
 v4:SRead:ISDIR
@@ -187,6 +189,7 @@ v4:SWriteSame:OK
 v4:SWriteSame:OPENMODE
 v4:SWriteSame:UNION_NOTSUPP
 v4:compound:BADCHAR
+v4:compound:BADHANDLE
 v4:compound:BADNAME
 v4:compound:BADSESSION
 v4:compound:BADTYPE
@@ -219,6 +222,7 @@ v4:compound:RESTOREFH
 v4:compound:SAME
 v4:compound:SEQ_MISORDERED
 v4:compound:SHARE_DENIED
+v4:compound:STALE
 v4:compound:STALE_CLIENTID
 v4:compound:SYMLINK
 v4:compound:UNION_NOTSUPP

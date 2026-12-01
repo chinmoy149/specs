@@ -37,6 +37,9 @@ module nfs4Test42 {
         // (configs/nfs4_memfs41.json), which is where it can be replayed
         // against a server that really is deployed that way.
         P_ROOT_EXPORT = true,
+        // This instance's server refuses a stale filehandle at PUTFH; the
+        // 4.0 instance below takes the other shape, so both are under test.
+        P_STALE_AT_PUTFH = true,
         // The self-tests assert the STANDARD, always: no deviation is
         // enabled and no tolerance relaxed, so a model branch that only a
         // deviating implementation takes can never shape what they check.
@@ -1742,6 +1745,96 @@ module nfs4Test42 {
                          RLink("z") ]))
             .expect(lastStatus == E_ISDIR)
 
+    // --- stale and bad filehandles ------------------------------------
+    // This instance refuses at PUTFH (P_STALE_AT_PUTFH); nfs4Test40 has the
+    // tests of the deferring shape.
+
+    // A directory (ino 1) and a symbolic link (ino 2), created and removed.
+    run staleFhSetup =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .then(runC([ seq0(2), RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 2))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(3), RPutrootfh, RRemove("d") ]))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+
+    // PUTFH of each answers NFS4ERR_STALE and ends the compound: the
+    // operation behind it has no result.
+    run staleFhAtPutfhTest =
+        staleFhSetup
+            .then(runC([ seq0(5), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(1)) == E_STALE)
+            .then(runC([ seq0(6), RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .then(runC([ seq0(7), RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // Bytes that are not a filehandle: NFS4ERR_BADHANDLE, at PUTFH.
+    run badFhTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 2)
+            .expect(statusOf(resAt(1)) == E_BADHANDLE)
+            .then(runC([ seq0(2), RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // A file removed while it is open is not stale: its filehandle works
+    // until the last close reaps it, and only then is it a stale one.
+    run staleFhOpenFileTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(4), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == OK)
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(staleInos == Set(1))
+            .then(runC([ seq0(6), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+
+    // A removed and reaped file that a layout still names is not presented:
+    // whether its filehandle is stale is the server's choice (usableLayouts).
+    run staleFhLayoutHeldBackTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(fs.removed.contains(1) and staleInos == Set())
+
+    // A handle that goes stale inside one compound is refused where it is
+    // used, whatever the PUTFH policy: PUTFH accepted it while its object
+    // was there.  (Not generated -- see putfhStale.)
+    run staleFhInsideCompoundTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ seq0(2), RPutfh(1), RSavefh, RPutrootfh,
+                         RRemove("d"), RRestorefh, RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 7)
+            .expect(statusOf(resAt(5)) == OK and
+                    statusOf(resAt(6)) == E_STALE)
+
     // A long random walk preserves the structural invariants.
     run randomWalkTest =
         init.then(120.reps(_ => all { inv, step }))
@@ -1752,6 +1845,10 @@ module nfs4Test42 {
 
     run randomDataWalkTest =
         init.then(80.reps(_ => all { inv, stepData }))
+
+    // So does the namespace walk with invalid filehandles mixed in.
+    run randomFilehandleWalkTest =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }
 
 // ---------------------------------------------------------------------
@@ -1783,6 +1880,9 @@ module nfs4Test40 {
         // (configs/nfs4_memfs41.json), which is where it can be replayed
         // against a server that really is deployed that way.
         P_ROOT_EXPORT = true,
+        // The other shape from nfs4Test42: PUTFH accepts a stale filehandle
+        // and the first operation that uses it answers NFS4ERR_STALE.
+        P_STALE_AT_PUTFH = false,
         // The self-tests assert the STANDARD, always: no deviation is
         // enabled and no tolerance relaxed, so a model branch that only a
         // deviating implementation takes can never shape what they check.
@@ -2075,6 +2175,39 @@ module nfs4Test40 {
             .then(runC([ RTestStateid([ SelAnon ]) ]))
             .expect(lastStatus == E_OP_ILLEGAL and lastResults.length() == 1)
 
+    // --- stale and bad filehandles, the deferring shape -----------------
+    // This instance's PUTFH accepts a stale filehandle (P_STALE_AT_PUTFH
+    // false) and the first operation that uses it refuses.
+
+    // PUTFH of a removed directory and of a removed symbolic link succeed;
+    // GETATTR and GETFH behind them answer NFS4ERR_STALE.
+    run staleFhDeferredTest =
+        boot40
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .then(runC([ RPutrootfh, RRemove("d") ]))
+            .then(runC([ RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+            .then(runC([ RPutfh(1) ]))
+            .expect(lastStatus == OK and lastResults.length() == 1)
+            .then(runC([ RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK and
+                    statusOf(resAt(1)) == E_STALE)
+            .then(runC([ RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK)
+
+    // NFS4ERR_BADHANDLE is never deferred: it is PUTFH's alone.
+    run badFh40Test =
+        boot40
+            .then(runC([ RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 1)
+
     run randomWalk40Test =
         init.then(120.reps(_ => all { inv, step }))
 
@@ -2082,4 +2215,10 @@ module nfs4Test40 {
     // (tombstones, expired stateids, the orphan reap) runs under inv.
     run randomLeaseWalk40Test =
         init.then(120.reps(_ => all { inv, stepLease }))
+
+    // The namespace walk with invalid filehandles mixed in, in the
+    // deferring shape: every operation putfhStale puts behind the PUTFH
+    // meets a current filehandle whose object is gone.
+    run randomFilehandleWalk40Test =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }
